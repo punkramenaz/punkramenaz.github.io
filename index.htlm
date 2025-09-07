@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Space Invaders - Simples</title>
+<style>
+  :root{ --bg:#000; --fg:#9fe6ff; --accent:#ffd166; }
+  html,body{ height:100%; margin:0; display:flex; align-items:center; justify-content:center; background:#071027; font-family:system-ui,Segoe UI,Roboto,Arial;}
+  canvas{ background: radial-gradient(ellipse at top,#071027 0%, #000 60%); box-shadow:0 6px 30px rgba(0,0,0,.7); border-radius:8px; }
+  #ui{ color:var(--fg); text-align:center; margin-top:12px; }
+  button{ background:var(--accent); border:none; padding:8px 12px; border-radius:6px; cursor:pointer; font-weight:600;}
+  small{ color:#9fb6c8; display:block; margin-top:6px;}
+</style>
+</head>
+<body>
+<canvas id="c" width="480" height="640"></canvas>
+<div id="ui">
+  <button id="restart">Reiniciar</button>
+  <small>Setas ← → ou A/D para mover — Espaço para atirar — P para pausar</small>
+  <div id="score" style="margin-top:8px;color:var(--fg)">Score: 0 — Vidas: 3</div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  // --- jogo: estado e configurações ---
+  let score = 0;
+  let lives = 3;
+  let gameOver = false;
+  let paused = false;
+
+  // jogador
+  const player = {
+    w: 36, h: 16,
+    x: W/2 - 18, y: H - 60,
+    speed: 240, // px/s
+    cooldown: 0
+  };
+
+  // tiros do jogador
+  const bullets = []; // {x,y,r,dy}
+
+  // inimigos (grid)
+  const invaders = [];
+  const invaderCfg = {
+    rows: 4,
+    cols: 8,
+    spacingX: 46,
+    spacingY: 36,
+    offsetX: 40,
+    offsetY: 60,
+    w: 28, h: 18,
+    speed: 28,       // pixels/seg (base)
+  };
+  let invDir = 1; // 1 direita, -1 esquerda
+  let invSpeedMultiplier = 1;
+  let invStepDown = 14; // px quando mudam de linha
+
+  // tiros dos invasores
+  const enemyShots = [];
+
+  // tempo
+  let lastTime = 0;
+
+  // inicializa grid
+  function initInvaders() {
+    invaders.splice(0, invaders.length);
+    for (let r = 0; r < invaderCfg.rows; r++) {
+      for (let c = 0; c < invaderCfg.cols; c++) {
+        invaders.push({
+          col: c, row: r,
+          x: invaderCfg.offsetX + c * invaderCfg.spacingX,
+          y: invaderCfg.offsetY + r * invaderCfg.spacingY,
+          w: invaderCfg.w,
+          h: invaderCfg.h,
+          alive: true,
+        });
+      }
+    }
+  }
+
+  initInvaders();
+
+  // input
+  const keys = {};
+  window.addEventListener('keydown', e => {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key === ' ' || e.key === 'Spacebar') e.preventDefault();
+    if (e.key.toLowerCase() === 'p') paused = !paused;
+  });
+  window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+  // utilidades
+  function rectsOverlap(a,b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  // atira do jogador
+  function playerShoot() {
+    if (player.cooldown > 0) return;
+    bullets.push({ x: player.x + player.w/2, y: player.y - 8, r: 3, dy: -420 });
+    player.cooldown = 0.35; // segundos
+  }
+
+  // inimigos atiram aleatoriamente
+  function enemyTryShoot(dt) {
+    // chance baseada em quantos invaders restam
+    const alive = invaders.filter(i=>i.alive);
+    if (!alive.length) return;
+    // diminuir frequência conforme restam poucos
+    const baseRate = 0.9; // tiros por segundo aproximadamente
+    // escolher um invasor da última linha de cada coluna para atirar
+    if (Math.random() < 0.015 * dt * 60) { // calibrado por frame
+      // agrupar por coluna e pegar o que tem maior row (mais embaixo)
+      const cols = {};
+      alive.forEach(i => {
+        if (!cols[i.col] || cols[i.col].row < i.row) cols[i.col] = i;
+      });
+      const candidates = Object.values(cols);
+      const shooter = candidates[Math.floor(Math.random() * candidates.length)];
+      if (shooter) {
+        enemyShots.push({ x: shooter.x + shooter.w/2, y: shooter.y + shooter.h + 6, dy: 160, w:4, h:8 });
+      }
+    }
+  }
+
+  // atualiza posição dos invaders em bloco
+  function updateInvaders(dt) {
+    // calcula bounds do bloco vivo
+    const alive = invaders.filter(i=>i.alive);
+    if (!alive.length) { // venceu
+      gameOver = true;
+      return;
+    }
+    let minX = Infinity, maxX = -Infinity, maxY = -Infinity;
+    alive.forEach(i => {
+      minX = Math.min(minX, i.x);
+      maxX = Math.max(maxX, i.x + i.w);
+      maxY = Math.max(maxY, i.y + i.h);
+    });
+    // velocidade aumenta conforme menos inimigos
+    invSpeedMultiplier = 1 + (invaderCfg.cols*invaderCfg.rows - alive.length) * 0.02;
+
+    const moveX = invDir * invaderCfg.speed * invSpeedMultiplier * dt;
+    // se bate nas bordas, desce e inverte
+    if (minX + moveX < 6 || maxX + moveX > W - 6) {
+      // desce
+      alive.forEach(i => i.y += invStepDown);
+      invDir *= -1;
+      // pequena aceleração visual
+      // testa se invaders chegaram muito baixo -> perda de vida / game over
+      if (maxY + invStepDown >= player.y) {
+        // tocou jogador -> game over
+        gameOver = true;
+      }
+    } else {
+      alive.forEach(i => i.x += moveX);
+    }
+  }
+
+  // lógica principal de atualização
+  function update(ts) {
+    if (!lastTime) lastTime = ts;
+    const dt = Math.min((ts - lastTime) / 1000, 0.05);
+    lastTime = ts;
+    if (paused || gameOver) {
+      draw();
+      requestAnimationFrame(update);
+      return;
+    }
+
+    // jogador movimento
+    const left = keys['arrowleft'] || keys['a'];
+    const right = keys['arrowright'] || keys['d'];
+    if (left && !right) player.x -= player.speed * dt;
+    if (right && !left) player.x += player.speed * dt;
+    player.x = Math.max(6, Math.min(W - player.w - 6, player.x));
+
+    // tiro
+    if (keys[' '] || keys['space']) playerShoot();
+    if (player.cooldown > 0) player.cooldown -= dt;
+
+    // atualiza tiros do jogador
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      b.y += b.dy * dt;
+      // colisões com invaders
+      for (let j = 0; j < invaders.length; j++) {
+        const inv = invaders[j];
+        if (!inv.alive) continue;
+        const boxBullet = { x: b.x - b.r, y: b.y - b.r, w: b.r*2, h: b.r*2 };
+        const boxInv = { x: inv.x, y: inv.y, w: inv.w, h: inv.h };
+        if (rectsOverlap(boxBullet, boxInv)) {
+          inv.alive = false;
+          bullets.splice(i,1);
+          score += 10;
+          break;
+        }
+      }
+      if (b && b.y < -10) bullets.splice(i,1);
+    }
+
+    // atualiza tiros inimigos
+    for (let i = enemyShots.length - 1; i >= 0; i--) {
+      const s = enemyShots[i];
+      s.y += s.dy * dt;
+      // colisão com jogador
+      const boxP = { x: player.x, y: player.y, w: player.w, h: player.h };
+      const boxS = { x: s.x - s.w/2, y: s.y - s.h/2, w: s.w, h: s.h };
+      if (rectsOverlap(boxP, boxS)) {
+        enemyShots.splice(i,1);
+        lives--;
+        if (lives <= 0) gameOver = true;
+        continue;
+      }
+      if (s.y > H + 10) enemyShots.splice(i,1);
+    }
+
+    // atualiza invaders (movimento em bloco)
+    updateInvaders(dt);
+
+    // inimigos atiram
+    enemyTryShoot(dt);
+
+    // se algum invader alcança o jogador verticalmente -> game over
+    for (let inv of invaders) {
+      if (inv.alive && inv.y + inv.h >= player.y) {
+        gameOver = true;
+      }
+    }
+
+    // atualização da UI
+    document.getElementById('score').textContent = `Score: ${score} — Vidas: ${lives}`;
+
+    draw();
+    requestAnimationFrame(update);
+  }
+
+  // render
+  function draw() {
+    ctx.clearRect(0,0,W,H);
+
+    // estrela de fundo leve
+    for (let i = 0; i < 40; i++) {
+      const t = (i*31) % 400;
+      ctx.fillStyle = 'rgba(255,255,255,0.03)';
+      ctx.fillRect((t*7)%W, (i*17)%H, 1.2, 1.2);
+    }
+
+    // desenha jogador
+    ctx.save();
+    ctx.translate(player.x + player.w/2, player.y + player.h/2);
+    ctx.fillStyle = '#9fe6ff';
+    ctx.beginPath();
+    ctx.moveTo(-player.w/2, player.h/2);
+    ctx.lineTo(0, -player.h/2);
+    ctx.lineTo(player.w/2, player.h/2);
+    ctx.closePath();
+    ctx.fill();
+    // pequeno cano
+    ctx.fillRect(-4, -player.h/2 - 6, 8, 6);
+    ctx.restore();
+
+    // desenha invaders
+    invaders.forEach(inv => {
+      if (!inv.alive) return;
+      ctx.fillStyle = '#ffd166';
+      // forma simples: retângulo com "olhos"
+      ctx.fillRect(inv.x, inv.y, inv.w, inv.h);
+      ctx.fillStyle = '#071027';
+      ctx.fillRect(inv.x + 4, inv.y + 4, 4, 4);
+      ctx.fillRect(inv.x + inv.w - 8, inv.y + 4, 4, 4);
+    });
+
+    // desenha tiros do jogador
+    ctx.fillStyle = '#bfffbf';
+    bullets.forEach(b => {
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI*2);
+      ctx.fill();
+    });
+
+    // desenha tiros inimigos
+    ctx.fillStyle = '#ff8b94';
+    enemyShots.forEach(s => {
+      ctx.fillRect(s.x - s.w/2, s.y - s.h/2, s.w, s.h);
+    });
+
+    // HUD (centro)
+    if (paused) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(W/2 - 120, H/2 - 36, 240, 72);
+      ctx.fillStyle = '#fff';
+      ctx.font = '20px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Pausado', W/2, H/2 + 8);
+    }
+
+    if (gameOver) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(W/2 - 160, H/2 - 56, 320, 112);
+      ctx.fillStyle = '#fff';
+      ctx.font = '24px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText(lives <= 0 ? 'Game Over' : 'Você venceu!', W/2, H/2 - 4);
+      ctx.font = '18px system-ui';
+      ctx.fillText(`Score final: ${score}`, W/2, H/2 + 24);
+    }
+  }
+
+  // reinicia
+  function restart() {
+    score = 0;
+    lives = 3;
+    gameOver = false;
+    paused = false;
+    player.x = W/2 - player.w/2;
+    bullets.length = 0;
+    enemyShots.length = 0;
+    initInvaders();
+    lastTime = 0;
+    requestAnimationFrame(update);
+  }
+
+  document.getElementById('restart').addEventListener('click', restart);
+
+  // inicia o loop
+  requestAnimationFrame(update);
+
+})();
+</script>
+</body>
+</html>
